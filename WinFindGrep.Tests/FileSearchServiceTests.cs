@@ -512,24 +512,182 @@ namespace WinFindGrep.Tests
             Assert.AreEqual("Replaced word WORD", newContent);
         }
 
-        [DataTestMethod]
-        [DataRow("alpha alphabet alpha\r\nalphabet only\r\n", "alpha", "omega", true, true, false, "omega alphabet omega\r\nalphabet only\r\n", 2, DisplayName = "Whole word leaves longer words alone")]
-        [DataRow("Alpha ALPHABET alpha", "alpha", "omega", false, true, false, "omega ALPHABET omega", 2, DisplayName = "Whole word, any case")]
-        [DataRow("price prices", "price", "$1 $& $$", true, true, false, "$1 $& $$ prices", 1, DisplayName = "Whole word inserts dollar signs literally")]
-        [DataRow("alpha alphabet alpha", "alpha", "omega", true, false, false, "omega omegabet omega", 3, DisplayName = "Without whole word every occurrence is counted")]
-        [DataRow("foo1 foo22 bar", @"foo(\d+)", "x$1", true, false, true, "x1 x22 bar", 2, DisplayName = "Regex counts original matches and keeps groups")]
-        public async Task ReplaceInFilesAsync_ReplacesAndCountsOccurrences(string content, string searchText, string replaceText, bool matchCase, bool matchWholeWord, bool useRegex, string expectedContent, int expectedCount)
+        private async Task<int> SearchAndReplace(string file, string find, string replace,
+            bool matchCase = false, bool wholeWord = false, bool regex = false, bool extended = false)
         {
-            var file = CreateTempFile("replace_count.txt", content);
-            var matches = new List<SearchResult>
+            var matches = _service!.SearchInFile(file, find, matchCase, wholeWord, regex, extended);
+            return await _service.ReplaceInFilesAsync(find, replace, matches, matchCase, wholeWord, regex, extended, null!);
+        }
+
+        [TestMethod]
+        public async Task Replace_WholeWord_LeavesLongerWordsAlone()
+        {
+            var file = CreateTempFile("whole.txt", "alpha alphabet\r\nAlpha, betalpha\r\n");
+            Assert.AreEqual(2, await SearchAndReplace(file, "alpha", "$1", wholeWord: true));
+            Assert.AreEqual("$1 alphabet\r\n$1, betalpha\r\n", File.ReadAllText(file));
+        }
+
+        [TestMethod]
+        public async Task Replace_CountsReplacementsInAllModes()
+        {
+            var file = CreateTempFile("count.txt", "aa a1 A2\na3");
+            Assert.AreEqual(3, await SearchAndReplace(file, @"a(\d)", "b$1", regex: true));
+            Assert.AreEqual("aa b1 b2\nb3", File.ReadAllText(file));
+            Assert.AreEqual(3, await SearchAndReplace(file, "b", "c", matchCase: true));
+            Assert.AreEqual("aa c1 c2\nc3", File.ReadAllText(file));
+        }
+
+        [TestMethod]
+        public async Task Replace_RegexAnchors_ApplyToEachLineAsInSearch()
+        {
+            var file = CreateTempFile("anchors.txt", "foo x\r\nfoo y foo\r\n");
+            Assert.AreEqual(2, await SearchAndReplace(file, "^foo", "bar", regex: true));
+            Assert.AreEqual(1, await SearchAndReplace(file, "foo$", "end", regex: true));
+            Assert.AreEqual("bar x\r\nbar y end\r\n", File.ReadAllText(file));
+        }
+
+        [TestMethod]
+        public async Task Replace_Extended_ConvertsTabs()
+        {
+            var file = CreateTempFile("ext.txt", "a\tb");
+            Assert.AreEqual(1, await SearchAndReplace(file, "\\t", "\\n", extended: true));
+            Assert.AreEqual("a\nb", File.ReadAllText(file));
+        }
+
+        [TestMethod]
+        public async Task Replace_KeepsEncodingAndOtherBytes()
+        {
+            var encodings = new System.Text.Encoding[]
             {
-                new() { FilePath = file, LineNumber = 1, LineContent = content, LastModified = File.GetLastWriteTime(file) }
+                new System.Text.UTF8Encoding(true), new System.Text.UTF8Encoding(false),
+                System.Text.Encoding.Unicode, System.Text.Encoding.BigEndianUnicode,
+                System.Text.Encoding.UTF32, new System.Text.UTF32Encoding(true, true),
+                System.Text.Encoding.Latin1
             };
+            foreach (var encoding in encodings)
+            {
+                var file = CreateTempFile("enc.txt", "");
+                File.WriteAllText(file, "caf\u00e9 alpha\r\n", encoding);
+                Assert.AreEqual(1, await SearchAndReplace(file, "alpha", "omega"), encoding.EncodingName);
+                var expected = encoding.GetPreamble().Concat(encoding.GetBytes("caf\u00e9 omega\r\n")).ToArray();
+                CollectionAssert.AreEqual(expected, File.ReadAllBytes(file), encoding.EncodingName);
+            }
+        }
 
-            var replaced = await _service!.ReplaceInFilesAsync(searchText, replaceText, matches, matchCase, matchWholeWord, useRegex, false, (_, _, _) => { });
+        [TestMethod]
+        public async Task Replace_TextTheFileCannotStore_LeavesFileAndReportsIt()
+        {
+            var file = CreateTempFile("old.txt", "");
+            File.WriteAllText(file, "caf\u00e9 alpha", System.Text.Encoding.Latin1);
+            var before = File.ReadAllBytes(file);
+            var errors = new List<string>();
+            _service!.OnErrorOccurred += errors.Add;
+            Assert.AreEqual(0, await SearchAndReplace(file, "alpha", "\u4e2d"));
+            Assert.AreEqual(1, errors.Count);
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(file));
+        }
 
-            Assert.AreEqual(expectedContent, await File.ReadAllTextAsync(file));
-            Assert.AreEqual(expectedCount, replaced);
+        [TestMethod]
+        public async Task Replace_HandlesEmptyLinesAndKeepsLineEndings()
+        {
+            var file = CreateTempFile("empty.txt", "a\r\n\r\nb\n\nc\r\rd\r\n");
+            Assert.AreEqual(3, await SearchAndReplace(file, "^$", "-", regex: true));
+            Assert.AreEqual("a\r\n-\r\nb\n-\nc\r-\rd\r\n", File.ReadAllText(file));
+        }
+
+        [TestMethod]
+        public async Task FindAndReplace_SeeTheSameTextInOlderEncodings()
+        {
+            var file = CreateTempFile("latin.txt", "");
+            File.WriteAllText(file, "caf\u00e9\ncaf", System.Text.Encoding.Latin1);
+            var found = _service!.SearchInFile(file, "caf", false, true, false, false);
+            Assert.AreEqual(2, found.Single().LineNumber);
+            Assert.AreEqual(1, await SearchAndReplace(file, "caf", "x", wholeWord: true));
+            Assert.AreEqual("caf\u00e9\nx", File.ReadAllText(file, System.Text.Encoding.Latin1));
+            Assert.AreEqual(1, _service.SearchInFile(file, "caf\u00e9", false, false, false, false).Count);
+        }
+
+        private async Task AssertReplaceRefuses(string file, string find, string replace, string reason)
+        {
+            var before = File.ReadAllBytes(file);
+            var errors = new List<string>();
+            _service!.OnErrorOccurred += errors.Add;
+            Assert.AreEqual(0, await SearchAndReplace(file, find, replace));
+            _service.OnErrorOccurred -= errors.Add;
+            StringAssert.Contains(errors.Single(), reason);
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(file));
+            Assert.AreEqual(1, Directory.GetFiles(_tempTestDirectory!).Length, "A temporary file was left behind.");
+        }
+
+        [TestMethod]
+        public async Task Replace_LeavesBinaryFilesAlone()
+        {
+            var file = CreateTempFile("picture.png", "version\0\u0001 alpha");
+            await AssertReplaceRefuses(file, "alpha", "omega", "binary");
+        }
+
+        [TestMethod]
+        public async Task Replace_DoesNotGuessHowToStoreAccentsInUnknownEncodings()
+        {
+            var file = CreateTempFile("cyrillic.txt", "");
+            File.WriteAllBytes(file, new byte[] { 0xE9, 0x20, 0x66, 0x6F, 0x6F });
+            await AssertReplaceRefuses(file, "foo", "caf\u00e9", "older encoding");
+        }
+
+        [TestMethod]
+        public async Task Replace_LeavesReadOnlyFilesAlone()
+        {
+            var file = CreateTempFile("readonly.txt", "alpha");
+            File.SetAttributes(file, FileAttributes.ReadOnly);
+            await AssertReplaceRefuses(file, "alpha", "omega", "read-only");
+            File.SetAttributes(file, FileAttributes.Normal);
+        }
+
+        [TestMethod]
+        public async Task Replace_LeavesFilesChangedSinceTheSearchAlone()
+        {
+            var file = CreateTempFile("edited.txt", "alpha");
+            var matches = _service!.SearchInFile(file, "alpha", false, false, false, false);
+            File.WriteAllText(file, "alpha alpha");
+            File.SetLastWriteTime(file, matches[0].LastModified.AddMinutes(1));
+            var errors = new List<string>();
+            _service.OnErrorOccurred += errors.Add;
+            Assert.AreEqual(0, await _service.ReplaceInFilesAsync("alpha", "omega", matches, false, false, false, false, null!));
+            StringAssert.Contains(errors.Single(), "changed since");
+            Assert.AreEqual("alpha alpha", File.ReadAllText(file));
+        }
+
+        [TestMethod]
+        public void Find_IgnoresTheByteOrderMark()
+        {
+            var file = CreateTempFile("bom.txt", "");
+            foreach (var encoding in new System.Text.Encoding[] { new System.Text.UTF8Encoding(true), new System.Text.UTF32Encoding(true, true) })
+            {
+                File.WriteAllText(file, "a\nfoo", encoding);
+                Assert.AreEqual(2, _service!.SearchInFile(file, "^(a|foo)$", false, false, true, false).Count);
+            }
+        }
+
+        [TestMethod]
+        public async Task Replace_ChangesALinkedFileOnlyOnce()
+        {
+            var file = CreateTempFile("real.txt", "TODO");
+            var link = Path.Combine(_tempTestDirectory!, "link.txt");
+            try
+            {
+                File.CreateSymbolicLink(link, file);
+            }
+            catch (IOException)
+            {
+                Assert.Inconclusive("Windows allows links only to administrators or in developer mode.");
+            }
+
+            var matches = new[] { file, link }
+                .SelectMany(f => _service!.SearchInFile(f, "TODO", false, false, false, false)).ToList();
+            Assert.AreEqual(2, matches.Count);
+            Assert.AreEqual(1, await _service!.ReplaceInFilesAsync("TODO", "TODO (done)", matches, false, false, false, false, null!));
+            Assert.AreEqual("TODO (done)", File.ReadAllText(file));
+            Assert.IsNotNull(new FileInfo(link).LinkTarget, "The link must stay a link.");
         }
     }
 }
