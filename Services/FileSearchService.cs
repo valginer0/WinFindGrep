@@ -243,16 +243,34 @@ namespace WinFindGrep.Services
             var comparison = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
             if (matchWholeWord)
             {
-                var escapedSearchText = Regex.Escape(searchText);
-                // This pattern uses negative lookarounds to ensure the search text is not preceded or
-                // followed by a word character (\w), making it a "whole word". This is more robust
-                // than \b in some edge cases involving punctuation.
-                var pattern = $@"(?<!\w){escapedSearchText}(?!\w)";
-                var options = matchCase ? RegexOptions.None : RegexOptions.IgnoreCase;
-                return Regex.IsMatch(line, pattern, options);
+                return Regex.IsMatch(line, GetWholeWordPattern(searchText), matchCase ? RegexOptions.None : RegexOptions.IgnoreCase);
             }
 
             return line.IndexOf(searchText, comparison) >= 0;
+        }
+
+        // Shared by search and replace, so that both agree on what a whole word is.
+        private static string GetWholeWordPattern(string searchText)
+        {
+            // This pattern uses negative lookarounds to ensure the search text is not preceded or
+            // followed by a word character (\w), making it a "whole word". This is more robust
+            // than \b in some edge cases involving punctuation.
+            return $@"(?<!\w){Regex.Escape(searchText)}(?!\w)";
+        }
+
+        private static int CountOccurrences(string content, string text, StringComparison comparison)
+        {
+            if (text.Length == 0) return 0;
+
+            int count = 0;
+            int index = 0;
+            while ((index = content.IndexOf(text, index, comparison)) >= 0)
+            {
+                count++;
+                index += text.Length;
+            }
+
+            return count;
         }
 
         internal string ProcessExtendedSearch(string searchText)
@@ -264,7 +282,7 @@ namespace WinFindGrep.Services
                 .Replace("\\0", "\0");
         }
         
-        // Placeholder for replace functionality that can be implemented later
+        // Returns the number of occurrences replaced, not the number of files changed.
         public async Task<int> ReplaceInFilesAsync(
             string searchText, 
             string replaceText, 
@@ -295,6 +313,7 @@ namespace WinFindGrep.Services
                     try
                     {
                         string content = File.ReadAllText(filePath);
+                        int occurrences = 0;
                         
                         if (useRegex)
                         {
@@ -302,8 +321,8 @@ namespace WinFindGrep.Services
                             {
                                 var regexOptions = matchCase ? RegexOptions.None : RegexOptions.IgnoreCase;
                                 var regex = new Regex(searchText, regexOptions);
+                                occurrences = regex.Matches(content).Count;
                                 content = regex.Replace(content, replaceText);
-                                replacedCount += regex.Matches(content).Count;
                             }
                             catch
                             {
@@ -317,13 +336,25 @@ namespace WinFindGrep.Services
                             
                             var comparison = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
                             
-                            // Simple string replacement for now
-                            // In a real implementation, this would need more work to handle whole word matching
-                            content = content.Replace(textToFind, textToReplace, comparison);
-                            replacedCount += 1; // This is not accurate, would need to count actual replacements
+                            if (matchWholeWord)
+                            {
+                                var regex = new Regex(GetWholeWordPattern(textToFind), matchCase ? RegexOptions.None : RegexOptions.IgnoreCase);
+                                occurrences = regex.Matches(content).Count;
+                                // The evaluator inserts the text as is; a plain string would treat "$1" or "$&" as a substitution.
+                                content = regex.Replace(content, _ => textToReplace);
+                            }
+                            else
+                            {
+                                occurrences = CountOccurrences(content, textToFind, comparison);
+                                content = content.Replace(textToFind, textToReplace, comparison);
+                            }
                         }
-                        
-                        File.WriteAllText(filePath, content);
+
+                        if (occurrences > 0)
+                        {
+                            File.WriteAllText(filePath, content);
+                            replacedCount += occurrences;
+                        }
                     }
                     catch (Exception)
                     {

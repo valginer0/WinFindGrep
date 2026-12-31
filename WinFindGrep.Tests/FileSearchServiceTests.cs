@@ -511,5 +511,25 @@ namespace WinFindGrep.Tests
             var newContent = await File.ReadAllTextAsync(file1);
             Assert.AreEqual("Replaced word WORD", newContent);
         }
+
+        [DataTestMethod]
+        [DataRow("alpha alphabet alpha\r\nalphabet only\r\n", "alpha", "omega", true, true, false, "omega alphabet omega\r\nalphabet only\r\n", 2, DisplayName = "Whole word leaves longer words alone")]
+        [DataRow("Alpha ALPHABET alpha", "alpha", "omega", false, true, false, "omega ALPHABET omega", 2, DisplayName = "Whole word, any case")]
+        [DataRow("price prices", "price", "$1 $& $$", true, true, false, "$1 $& $$ prices", 1, DisplayName = "Whole word inserts dollar signs literally")]
+        [DataRow("alpha alphabet alpha", "alpha", "omega", true, false, false, "omega omegabet omega", 3, DisplayName = "Without whole word every occurrence is counted")]
+        [DataRow("foo1 foo22 bar", @"foo(\d+)", "x$1", true, false, true, "x1 x22 bar", 2, DisplayName = "Regex counts original matches and keeps groups")]
+        public async Task ReplaceInFilesAsync_ReplacesAndCountsOccurrences(string content, string searchText, string replaceText, bool matchCase, bool matchWholeWord, bool useRegex, string expectedContent, int expectedCount)
+        {
+            var file = CreateTempFile("replace_count.txt", content);
+            var matches = new List<SearchResult>
+            {
+                new() { FilePath = file, LineNumber = 1, LineContent = content, LastModified = File.GetLastWriteTime(file) }
+            };
+
+            var replaced = await _service!.ReplaceInFilesAsync(searchText, replaceText, matches, matchCase, matchWholeWord, useRegex, false, (_, _, _) => { });
+
+            Assert.AreEqual(expectedContent, await File.ReadAllTextAsync(file));
+            Assert.AreEqual(expectedCount, replaced);
+        }
     }
 }
