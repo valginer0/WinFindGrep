@@ -17,6 +17,18 @@ namespace WinFindGrep.Forms
         private readonly HistoryService _historyService;
         private CancellationTokenSource? _cts;
 
+        // What the listed results were found with; Replace must not use anything else
+        private SearchSettings? _listedSearch;
+
+        private sealed record SearchSettings(
+            string Text, bool Case, bool Word, bool Regex, bool Extended,
+            string Directories, string Filters, bool SubFolders);
+
+        private SearchSettings CurrentSearch() => new(
+            txtFindWhat.Text, chkMatchCase.Checked, chkMatchWholeWord.Checked,
+            rbRegularExpression.Checked, rbExtended.Checked,
+            txtDirectories.Text, txtFilters.Text, chkInAllSubFolders.Checked);
+
         public MainForm()
         {
             InitializeComponent();
@@ -123,19 +135,20 @@ namespace WinFindGrep.Forms
 
         private async Task SearchFiles(CancellationToken token = default)
         {
-            var searchText = txtFindWhat.Text;
-            var directories = txtDirectories.Text.Split(',').Select(d => d.Trim()).Where(d => !string.IsNullOrEmpty(d)).ToArray();
-            var filters = txtFilters.Text.Split(',').Select(f => f.Trim()).Where(f => !string.IsNullOrEmpty(f)).ToArray();
+            var search = CurrentSearch();
+            _listedSearch = null;
+            var directories = search.Directories.Split(',').Select(d => d.Trim()).Where(d => !string.IsNullOrEmpty(d)).ToArray();
+            var filters = search.Filters.Split(',').Select(f => f.Trim()).Where(f => !string.IsNullOrEmpty(f)).ToArray();
             
             var matches = await _searchService.SearchFilesAsync(
                 directories,
                 filters,
-                chkInAllSubFolders.Checked,
-                searchText,
-                chkMatchCase.Checked,
-                chkMatchWholeWord.Checked,
-                rbRegularExpression.Checked,
-                rbExtended.Checked,
+                search.SubFolders,
+                search.Text,
+                search.Case,
+                search.Word,
+                search.Regex,
+                search.Extended,
                 (status, current, total) =>
                 {
                     this.Invoke(new Action(() =>
@@ -149,6 +162,8 @@ namespace WinFindGrep.Forms
                     }));
                 },
                 token);
+
+            _listedSearch = search;
 
             // Update UI with results
             lvResults.Items.Clear();
@@ -185,6 +200,13 @@ namespace WinFindGrep.Forms
                 return;
             }
 
+            var search = CurrentSearch();
+            if (_listedSearch != search)
+            {
+                MessageBox.Show("The search has changed since the results were listed. Please click Find All again first.", "Replace", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             var result = MessageBox.Show($"This will replace all occurrences of '{txtFindWhat.Text}' with '{txtReplaceWith.Text}' in all matching files. Continue?", 
                 "Replace in Files", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             
@@ -194,6 +216,10 @@ namespace WinFindGrep.Forms
                 btnReplaceInFiles.Enabled = false;
                 progressBar.Value = 0;
                 lblStatus.Text = "Replacing...";
+
+                var skippedFiles = new List<string>();
+                Action<string> collectSkipped = skippedFiles.Add;
+                _searchService.OnErrorOccurred += collectSkipped;
 
                 try
                 {
@@ -205,13 +231,13 @@ namespace WinFindGrep.Forms
                     }
 
                     var replacedCount = await _searchService.ReplaceInFilesAsync(
-                        txtFindWhat.Text,
+                        search.Text,
                         txtReplaceWith.Text,
                         matchesToReplace,
-                        chkMatchCase.Checked,
-                        chkMatchWholeWord.Checked,
-                        rbRegularExpression.Checked,
-                        rbExtended.Checked,
+                        search.Case,
+                        search.Word,
+                        search.Regex,
+                        search.Extended,
                         (status, current, total) =>
                         {
                             this.Invoke(new Action(() =>
@@ -225,7 +251,15 @@ namespace WinFindGrep.Forms
                             }));
                         });
 
-                    MessageBox.Show($"Replacement completed. Modified {replacedCount} occurrences.", "Replace", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    _searchService.OnErrorOccurred -= collectSkipped;
+                    var message = $"Replacement completed. Modified {replacedCount} occurrences.";
+                    if (skippedFiles.Count > 0)
+                    {
+                        message += $"\n\n{skippedFiles.Count} file(s) could not be changed:\n"
+                            + string.Join("\n", skippedFiles.Take(10));
+                    }
+                    MessageBox.Show(message, "Replace", MessageBoxButtons.OK,
+                        skippedFiles.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
                     
                     // Refresh the search results after replacing
                     lvResults.Items.Clear();
@@ -237,6 +271,7 @@ namespace WinFindGrep.Forms
                 }
                 finally
                 {
+                    _searchService.OnErrorOccurred -= collectSkipped;
                     btnFindAll.Enabled = true;
                     btnReplaceInFiles.Enabled = true;
                     lblStatus.Text = "Ready";
